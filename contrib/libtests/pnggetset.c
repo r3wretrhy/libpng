@@ -910,6 +910,148 @@ test_quantize_arguments(void)
 }
 #endif /* PNG_READ_QUANTIZE_SUPPORTED */
 
+#ifdef PNG_APNG_SUPPORTED
+static void PNGCBAPI
+quiet_error_fn(png_structp png_ptr, png_const_charp msg)
+{
+   (void)msg;
+   png_longjmp(png_ptr, 1);
+}
+
+static void PNGCBAPI
+quiet_warn_fn(png_structp png_ptr, png_const_charp msg)
+{
+   (void)png_ptr;
+   (void)msg;
+}
+
+/* Test: png_set_next_frame_fcTL works after png_set_IHDR before
+ * png_write_info, validates against info_ptr dimensions, and preserves
+ * BLEND_OP_OVER for images with an alpha channel.
+ */
+static int
+test_fctl_before_write_info(void)
+{
+   png_structp png_ptr;
+   png_infop info_ptr;
+   png_uint_32 w = 0, h = 0, x = 0, y = 0;
+   png_uint_16 dnum = 0, dden = 0;
+   png_byte dispose = 0, blend = 0;
+   int rejected;
+
+   /* Case 1: RGBA image with valid sub-frame and BLEND_OP_OVER. */
+   png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING,
+       NULL, quiet_error_fn, quiet_warn_fn);
+   if (png_ptr == NULL)
+      return 1;
+   info_ptr = png_create_info_struct(png_ptr);
+   if (info_ptr == NULL)
+   {
+      png_destroy_write_struct(&png_ptr, NULL);
+      return 1;
+   }
+   if (setjmp(png_jmpbuf(png_ptr)))
+   {
+      fprintf(stderr, "pnggetset: unexpected error for valid RGBA fcTL\n");
+      png_destroy_write_struct(&png_ptr, &info_ptr);
+      return 1;
+   }
+
+   png_set_IHDR(png_ptr, info_ptr, 16, 12, 8, PNG_COLOR_TYPE_RGB_ALPHA,
+       PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_BASE, PNG_FILTER_TYPE_BASE);
+
+   if (!png_set_next_frame_fcTL(png_ptr, info_ptr, 8, 6, 4, 3, 1, 10,
+       PNG_fcTL_DISPOSE_OP_NONE, PNG_fcTL_BLEND_OP_OVER))
+   {
+      fprintf(stderr, "pnggetset: png_set_next_frame_fcTL returned 0\n");
+      png_destroy_write_struct(&png_ptr, &info_ptr);
+      return 1;
+   }
+
+   if (!png_get_next_frame_fcTL(png_ptr, info_ptr, &w, &h, &x, &y,
+       &dnum, &dden, &dispose, &blend))
+   {
+      fprintf(stderr, "pnggetset: png_get_next_frame_fcTL returned 0\n");
+      png_destroy_write_struct(&png_ptr, &info_ptr);
+      return 1;
+   }
+
+   if (w != 8 || h != 6 || x != 4 || y != 3 || dnum != 1 || dden != 10 ||
+       dispose != PNG_fcTL_DISPOSE_OP_NONE ||
+       blend != PNG_fcTL_BLEND_OP_OVER)
+   {
+      fprintf(stderr,
+          "pnggetset: fcTL mismatch (w=%u h=%u x=%u y=%u blend=%u)\n",
+          (unsigned)w, (unsigned)h, (unsigned)x, (unsigned)y, (unsigned)blend);
+      png_destroy_write_struct(&png_ptr, &info_ptr);
+      return 1;
+   }
+   png_destroy_write_struct(&png_ptr, &info_ptr);
+
+   /* Case 2: Opaque RGB image downgrades BLEND_OP_OVER to BLEND_OP_SOURCE. */
+   png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING,
+       NULL, quiet_error_fn, quiet_warn_fn);
+   if (png_ptr == NULL)
+      return 1;
+   info_ptr = png_create_info_struct(png_ptr);
+   if (info_ptr == NULL)
+   {
+      png_destroy_write_struct(&png_ptr, NULL);
+      return 1;
+   }
+   if (setjmp(png_jmpbuf(png_ptr)))
+   {
+      fprintf(stderr, "pnggetset: unexpected error for opaque RGB fcTL\n");
+      png_destroy_write_struct(&png_ptr, &info_ptr);
+      return 1;
+   }
+
+   png_set_IHDR(png_ptr, info_ptr, 16, 12, 8, PNG_COLOR_TYPE_RGB,
+       PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_BASE, PNG_FILTER_TYPE_BASE);
+   png_set_next_frame_fcTL(png_ptr, info_ptr, 8, 6, 4, 3, 1, 10,
+       PNG_fcTL_DISPOSE_OP_NONE, PNG_fcTL_BLEND_OP_OVER);
+   png_get_next_frame_fcTL(png_ptr, info_ptr, &w, &h, &x, &y,
+       &dnum, &dden, &dispose, &blend);
+   if (blend != PNG_fcTL_BLEND_OP_SOURCE)
+   {
+      fprintf(stderr, "pnggetset: expected BLEND_OP_SOURCE for opaque RGB\n");
+      png_destroy_write_struct(&png_ptr, &info_ptr);
+      return 1;
+   }
+   png_destroy_write_struct(&png_ptr, &info_ptr);
+
+   /* Case 3: Frame exceeding IHDR bounds is still rejected. */
+   png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING,
+       NULL, quiet_error_fn, quiet_warn_fn);
+   if (png_ptr == NULL)
+      return 1;
+   info_ptr = png_create_info_struct(png_ptr);
+   if (info_ptr == NULL)
+   {
+      png_destroy_write_struct(&png_ptr, NULL);
+      return 1;
+   }
+   png_set_IHDR(png_ptr, info_ptr, 16, 12, 8, PNG_COLOR_TYPE_RGB_ALPHA,
+       PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_BASE, PNG_FILTER_TYPE_BASE);
+
+   rejected = 0;
+   if (setjmp(png_jmpbuf(png_ptr)))
+      rejected = 1;
+   else
+      png_set_next_frame_fcTL(png_ptr, info_ptr, 10, 6, 7, 0, 1, 10,
+          PNG_fcTL_DISPOSE_OP_NONE, PNG_fcTL_BLEND_OP_SOURCE);
+
+   png_destroy_write_struct(&png_ptr, &info_ptr);
+   if (!rejected)
+   {
+      fprintf(stderr, "pnggetset: oversized fcTL was not rejected\n");
+      return 1;
+   }
+
+   return 0;
+}
+#endif /* PNG_APNG_SUPPORTED */
+
 int
 main(void)
 {
@@ -999,6 +1141,18 @@ main(void)
    printf("Testing png_set_quantize argument checks... ");
    fflush(stdout);
    if (test_quantize_arguments() != 0)
+   {
+      printf("FAIL\n");
+      result = 1;
+   }
+   else
+      printf("PASS\n");
+#endif
+
+#ifdef PNG_APNG_SUPPORTED
+   printf("Testing png_set_next_frame_fcTL before png_write_info... ");
+   fflush(stdout);
+   if (test_fctl_before_write_info() != 0)
    {
       printf("FAIL\n");
       result = 1;
