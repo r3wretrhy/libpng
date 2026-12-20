@@ -39,3 +39,16 @@ else()
     target_link_libraries(png2pnm PRIVATE png_static)
     target_link_libraries(pnm2png PRIVATE png_static)
 endif()
+
+enable_testing()
+add_executable(pnm2png_test pnm2png_test.c)
+if(PNGMINUS_USE_SYSTEM_PNG)
+    target_link_libraries(pnm2png_test PRIVATE PNG::PNG)
+else()
+    target_include_directories(pnm2png_test PRIVATE
+        "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../..>"
+        "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/libpng>"
+    )
+    target_link_libraries(pnm2png_test PRIVATE png_static)
+endif()
+add_test(NAME pnm2png_test COMMAND pnm2png_test $<TARGET_FILE:pnm2png>)

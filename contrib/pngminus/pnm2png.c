@@ -37,6 +37,8 @@ int fscan_pnm_token (FILE *pnm_file, char *token_buf, size_t token_buf_size);
 int fscan_pnm_uint_32 (FILE *pnm_file, png_uint_32 *num_ptr);
 png_uint_32 get_pnm_data (FILE *pnm_file, int depth);
 png_uint_32 get_pnm_value (FILE *pnm_file, int depth);
+static png_byte replicate_to_byte (unsigned int sample, int depth);
+static int get_pnm_byte (FILE *pnm_file);
 
 /*
  *  main
@@ -207,6 +209,47 @@ BOOL pnm2png (FILE *pnm_file, FILE *png_file, FILE *alpha_file,
 }
 
 /*
+ * replicate_to_byte - repeat a sample of `depth` bits until it fills a byte.
+ *                     0x0A at depth 4 becomes 0xAA.  Depth 8 and 16 are
+ *                     returned unchanged (the low 8 bits, for depth 16).
+ */
+static png_byte
+replicate_to_byte (unsigned int sample, int depth)
+{
+  unsigned int value;
+  int filled;
+
+  if (depth >= 8)
+    return (png_byte) sample;
+
+  if (depth <= 0)
+    return 0;
+
+  value = sample & ((1U << depth) - 1U);
+  filled = depth;
+  while (filled < 8)
+  {
+    value |= value << filled;
+    filled <<= 1;
+  }
+
+  return (png_byte) value;
+}
+
+/* Read one raw sample byte.  A short file is treated as zeroes. */
+static int
+get_pnm_byte (FILE *pnm_file)
+{
+  int value;
+
+  value = fgetc (pnm_file);
+  if (value == EOF)
+    return 0;
+
+  return value;
+}
+
+/*
  *  do_pnm2png - does the conversion in a fully-initialized libpng context
  */
 
@@ -229,6 +272,9 @@ BOOL do_pnm2png (png_struct *png_ptr, png_info *info_ptr,
   int           alpha_depth = 0, alpha_present = 0;
   BOOL          alpha_raw = FALSE;
   BOOL          packed_bitmap = FALSE;
+  png_byte      acc;
+  int           shift;
+  png_uint_32   bit;
 
   /* read header of PNM file */
 
@@ -392,13 +438,39 @@ BOOL do_pnm2png (png_struct *png_ptr, png_info *info_ptr,
   for (row = 0; row < height; row++)
   {
     pix_ptr = row_pointers[row];
-    if (packed_bitmap)
+    if (packed_bitmap && raw)
     {
       for (i = 0; i < row_bytes; i++)
       {
-        /* png supports this format natively so no conversion is needed */
-        *pix_ptr++ = get_pnm_data (pnm_file, 8);
+        /* Raw PBM is already packed MSB-first, the same layout as PNG. */
+        *pix_ptr++ = (png_byte) get_pnm_data (pnm_file, 8);
       }
+    }
+    else if (packed_bitmap)
+    {
+      /* ASCII PBM stores one 0/1 token per pixel, not packed bytes. */
+      acc = 0;
+      shift = 7;
+
+      for (col = 0; col < width; col++)
+      {
+        bit = 0;
+
+        if (fscan_pnm_uint_32 (pnm_file, &bit) == 1 && bit != 0)
+          acc = (png_byte) (acc | (png_byte) (1U << shift));
+
+        if (shift == 0)
+        {
+          *pix_ptr++ = acc;
+          acc = 0;
+          shift = 7;
+        }
+        else
+          shift--;
+      }
+
+      if (shift != 7)
+        *pix_ptr++ = acc;
     }
     else
     {
@@ -408,15 +480,24 @@ BOOL do_pnm2png (png_struct *png_ptr, png_info *info_ptr,
         {
           if (raw)
           {
-            *pix_ptr++ = get_pnm_data (pnm_file, bit_depth);
-            if (bit_depth == 16)
-              *pix_ptr++ = get_pnm_data (pnm_file, bit_depth);
+            /* Raw PGM/PPM stores one byte per sample when maxval < 256,
+             * even if the value fits in 1, 2 or 4 bits.
+             */
+            if (bit_depth < 8)
+              *pix_ptr++ = replicate_to_byte (
+                  (unsigned int) get_pnm_byte (pnm_file), bit_depth);
+            else
+            {
+              *pix_ptr++ = (png_byte) get_pnm_data (pnm_file, bit_depth);
+              if (bit_depth == 16)
+                *pix_ptr++ = (png_byte) get_pnm_data (pnm_file, bit_depth);
+            }
           }
           else
           {
             if (bit_depth <= 8)
             {
-              *pix_ptr++ = get_pnm_value (pnm_file, bit_depth);
+              *pix_ptr++ = (png_byte) get_pnm_value (pnm_file, bit_depth);
             }
             else
             {
@@ -433,27 +514,40 @@ BOOL do_pnm2png (png_struct *png_ptr, png_info *info_ptr,
         {
           if (alpha_raw)
           {
-            *pix_ptr++ = get_pnm_data (alpha_file, alpha_depth);
-            if (alpha_depth == 16)
-              *pix_ptr++ = get_pnm_data (alpha_file, alpha_depth);
+            if (alpha_depth < 8)
+              *pix_ptr++ = replicate_to_byte (
+                  (unsigned int) get_pnm_byte (alpha_file), alpha_depth);
+            else
+            {
+              *pix_ptr++ = (png_byte) get_pnm_data (alpha_file, alpha_depth);
+              if (alpha_depth == 16)
+                *pix_ptr++ = (png_byte) get_pnm_data (alpha_file, alpha_depth);
+            }
           }
           else
           {
             if (alpha_depth <= 8)
             {
-              *pix_ptr++ = get_pnm_value (alpha_file, bit_depth);
+              *pix_ptr++ = (png_byte) get_pnm_value (alpha_file, alpha_depth);
             }
             else
             {
-              val16 = get_pnm_value (alpha_file, bit_depth);
+              val16 = get_pnm_value (alpha_file, alpha_depth);
               *pix_ptr++ = (png_byte) ((val16 >> 8) & 0xFF);
               *pix_ptr++ = (png_byte) (val16 & 0xFF);
             }
           }
         } /* end if alpha */
-      } /* end if packed_bitmap */
-    } /* end for col */
+      } /* end for col */
+    } /* end if packed_bitmap */
   } /* end for row */
+
+  /* PNG allows bit depths below 8 only for gray and palette images.
+   * Widen the other color types to 8 bits.  The samples were already
+   * replicated, so a maxval-15 white stays white.
+   */
+  if (bit_depth < 8 && color_type != PNG_COLOR_TYPE_GRAY)
+    bit_depth = 8;
 
   /* we're going to write more or less the same PNG as the input file */
   png_set_IHDR (png_ptr, info_ptr, width, height, bit_depth, color_type,
@@ -462,12 +556,19 @@ BOOL do_pnm2png (png_struct *png_ptr, png_info *info_ptr,
 
   if (packed_bitmap == TRUE)
   {
-    png_set_packing (png_ptr);
+    /* Rows are already packed.  Invert only: PBM uses 1 for black. */
     png_set_invert_mono (png_ptr);
   }
 
   /* write the file header information */
   png_write_info (png_ptr, info_ptr);
+
+  /* png_write_IHDR() records the file bit depth as the user bit depth
+   * and clears any earlier usr_bit_depth change.  Gray rows below 8 bits
+   * are one byte per sample, so packing has to be requested after that.
+   */
+  if (packed_bitmap == FALSE && bit_depth < 8)
+    png_set_packing (png_ptr);
 
   /* write out the entire image data in one call */
   png_write_image (png_ptr, row_pointers);
@@ -619,7 +720,7 @@ png_uint_32 get_pnm_data (FILE *pnm_file, int depth)
 
   ret_value = old_value & mask;
   for (i = 1; i < (8 / depth); i++)
-    ret_value = ret_value || (ret_value >> depth);
+    ret_value = ret_value | (ret_value >> depth);
 
   old_value = (old_value << depth) & 0xFF;
   bits_left -= depth;
@@ -654,8 +755,7 @@ png_uint_32 get_pnm_value (FILE *pnm_file, int depth)
   ret_value &= mask;
 
   if (depth < 8)
-    for (i = 0; i < (8 / depth); i++)
-      ret_value = (ret_value << depth) || ret_value;
+    return replicate_to_byte (ret_value, depth);
 
   return ret_value;
 }
